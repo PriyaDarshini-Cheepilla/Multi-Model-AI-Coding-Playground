@@ -235,12 +235,6 @@ All tests run without real API keys or network access:
 
 ---
 
-## Screenshots
-
-*(Add screenshots of Home, AI Playground, Benchmark Center, Code Evaluation, Leaderboard, Analytics Dashboard, Blind Evaluation, Reports, and Settings.)*
-
----
-
 ## Future Improvements
 
 - Additional LLM providers (OpenAI, Anthropic, Gemini, local Ollama).
