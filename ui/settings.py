@@ -1,12 +1,15 @@
-"""Application settings, API status, model configuration, and pricing page."""
+"""Application settings, API status, model/judge config, pricing, and DB maintenance."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import streamlit as st
 
 from config import AppConfig
 from database.db import DatabaseManager
 from evaluation.code_executor import check_docker_availability
+from evaluation.scoring import DEFAULT_FINAL_WEIGHTS
 from models.groq_provider import GroqProvider
 from models.model_registry import ModelRegistry, SETTINGS_DEMO_MODE_KEY
 from utils.helpers import mask_api_key
@@ -18,9 +21,8 @@ def render_settings_page(
     groq_provider: GroqProvider,
     config: AppConfig,
 ) -> None:
-    """Render Settings page without ever exposing the complete API key."""
     st.markdown("## Settings")
-    st.caption("Configure GroqCloud models, pricing estimates, execution mode, and verify connectivity.")
+    st.caption("Configure GroqCloud models, AI judge, pricing estimates, execution mode, and database maintenance.")
 
     # Section 1: API & Mode Status
     st.markdown("### Provider & Environment Status")
@@ -64,11 +66,9 @@ def render_settings_page(
                 st.warning("Disabled (Docker unavailable)")
                 st.caption(docker.reason)
 
-    # Live connectivity check
     if st.button("Test GroqCloud Connection & Verify Model IDs", type="secondary"):
         with st.spinner("Contacting GroqCloud API..."):
-            result = groq_provider.check_connection()
-            st.session_state["groq_conn_check"] = result
+            st.session_state["groq_conn_check"] = groq_provider.check_connection()
 
     conn_check = st.session_state.get("groq_conn_check")
     if conn_check:
@@ -77,28 +77,47 @@ def render_settings_page(
             avail = conn_check.get("available_models", [])
             if avail:
                 availability_map = registry.check_availability(avail)
-                status_lines = []
-                for m in registry.list_models():
-                    ok = availability_map.get(m.model_id, False)
-                    icon = "Available" if ok else "NOT FOUND in account"
-                    status_lines.append(f"- **{m.name}** (`{m.model_id}`): **{icon}**")
-                st.markdown("\n".join(status_lines))
+                st.markdown("\n".join(
+                    f"- **{m.name}** (`{m.model_id}`): **{'Available' if availability_map.get(m.model_id) else 'NOT FOUND in account'}**"
+                    for m in registry.list_models()
+                ))
                 with st.expander(f"All {len(avail)} GroqCloud models visible to your account"):
                     st.code("\n".join(avail), language="text")
         else:
             st.error(conn_check["message"])
 
-    # Section 2: Model & Pricing Configuration
+    # Section 2: AI Judge & Final Scoring Weights
+    st.markdown("---")
+    st.markdown("### AI-as-a-Judge & Scoring Methodology")
+    j_col, w_col = st.columns(2)
+    with j_col:
+        with st.container(border=True):
+            models = registry.list_models(enabled_only=False)
+            key_to_label = {m.key: f"{m.name} ({m.model_id})" for m in models}
+            saved_judge = db.get_setting("judge_model_key", models[0].key if models else "")
+            keys = list(key_to_label.keys())
+            sel_key = st.selectbox(
+                "Default AI Judge Model",
+                options=keys,
+                index=keys.index(saved_judge) if saved_judge in keys else 0,
+                format_func=lambda k: key_to_label[k],
+                key="settings_judge_model",
+            )
+            if st.button("Save Default Judge", key="save_judge_btn"):
+                db.set_setting("judge_model_key", sel_key)
+                st.success("Default AI Judge model saved.")
+    with w_col:
+        with st.container(border=True):
+            st.markdown("**Final Benchmark Score Weights (/100)**")
+            for k, v in DEFAULT_FINAL_WEIGHTS.items():
+                st.write(f"- `{k}`: **{int(v * 100)}%**")
+            st.caption("Missing metrics are kept separate and never treated as 0 or 100.")
+
+    # Section 3: Model & Pricing Configuration
     st.markdown("---")
     st.markdown("### Configurable Groq Models & Pricing Estimates")
-    st.caption(
-        "Model IDs and pricing (USD per 1M tokens) persist in SQLite. Leave pricing blank to display `N/A` "
-        "instead of inventing rates."
-    )
-
-    models = registry.list_models(enabled_only=False)
-    for model in models:
-        with st.expander(f"{model.name} — `{model.model_id}` ({'Enabled' if model.enabled else 'Disabled'})", expanded=True):
+    for model in registry.list_models(enabled_only=False):
+        with st.expander(f"{model.name} — `{model.model_id}` ({'Enabled' if model.enabled else 'Disabled'})", expanded=False):
             with st.form(key=f"model_form_{model.key}"):
                 c1, c2 = st.columns(2)
                 with c1:
@@ -107,49 +126,25 @@ def render_settings_page(
                     desc_val = st.text_input("Description", value=model.description)
                 with c2:
                     t1, t2 = st.columns(2)
-                    with t1:
-                        enabled_val = st.checkbox("Enabled", value=model.enabled)
-                    with t2:
-                        default_val = st.checkbox("Selected by default", value=model.is_default)
-
+                    enabled_val = t1.checkbox("Enabled", value=model.enabled)
+                    default_val = t2.checkbox("Selected by default", value=model.is_default)
                     p1, p2 = st.columns(2)
-                    with p1:
-                        temp_val = st.number_input("Temperature", min_value=0.0, max_value=2.0, value=float(model.temperature), step=0.1)
-                    with p2:
-                        max_tok_val = st.number_input("Max Output Tokens", min_value=64, max_value=32768, value=int(model.max_tokens), step=128)
-
+                    temp_val = p1.number_input("Temperature", 0.0, 2.0, float(model.temperature), 0.1)
+                    max_tok_val = p2.number_input("Max Output Tokens", 64, 32768, int(model.max_tokens), 128)
                     pr1, pr2 = st.columns(2)
-                    with pr1:
-                        in_price_str = st.text_input(
-                            "Input $/1M tokens",
-                            value="" if model.input_price_per_1m is None else str(model.input_price_per_1m),
-                            placeholder="Leave blank for N/A",
-                        )
-                    with pr2:
-                        out_price_str = st.text_input(
-                            "Output $/1M tokens",
-                            value="" if model.output_price_per_1m is None else str(model.output_price_per_1m),
-                            placeholder="Leave blank for N/A",
-                        )
+                    in_price_str = pr1.text_input("Input $/1M tokens", "" if model.input_price_per_1m is None else str(model.input_price_per_1m))
+                    out_price_str = pr2.text_input("Output $/1M tokens", "" if model.output_price_per_1m is None else str(model.output_price_per_1m))
 
-                submitted = st.form_submit_button(f"Save {model.name}", type="primary")
-                if submitted:
+                if st.form_submit_button(f"Save {model.name}", type="primary"):
                     try:
-                        in_price = float(in_price_str.strip()) if in_price_str.strip() else None
-                        out_price = float(out_price_str.strip()) if out_price_str.strip() else None
+                        in_p = float(in_price_str.strip()) if in_price_str.strip() else None
+                        out_p = float(out_price_str.strip()) if out_price_str.strip() else None
                         registry.update_model(
-                            model.key,
-                            name=name_val,
-                            model_id=model_id_val,
-                            description=desc_val,
-                            enabled=enabled_val,
-                            is_default=default_val,
-                            temperature=temp_val,
-                            max_tokens=int(max_tok_val),
-                            input_price_per_1m=in_price,
-                            output_price_per_1m=out_price,
+                            model.key, name=name_val, model_id=model_id_val, description=desc_val,
+                            enabled=enabled_val, is_default=default_val, temperature=temp_val,
+                            max_tokens=int(max_tok_val), input_price_per_1m=in_p, output_price_per_1m=out_p,
                         )
-                        st.success(f"Saved configuration for **{name_val}** (`{model_id_val}`).")
+                        st.success(f"Saved **{name_val}**.")
                         st.rerun()
                     except ValueError as exc:
                         st.error(f"Invalid configuration: {exc}")
@@ -158,3 +153,22 @@ def render_settings_page(
         registry.reset_to_defaults()
         st.success("Model configurations reset to defaults.")
         st.rerun()
+
+    # Section 4: Database Integrity & Backup
+    st.markdown("---")
+    st.markdown("### SQLite Database Maintenance")
+    d1, d2 = st.columns(2)
+    with d1:
+        ok, msg = db.check_integrity()
+        versions = db.get_schema_versions()
+        st.write(f"**Path:** `{config.database_path}`")
+        st.write(f"**Schema Versions Applied:** `{versions}`")
+        if ok:
+            st.success(f"Integrity Check: `{msg}`")
+        else:
+            st.error(f"Integrity Check Failed: `{msg}`")
+    with d2:
+        if st.button("Create Backup Snapshot", key="db_backup_btn"):
+            backup_path = Path(config.database_path).parent / "backups" / "playground_backup.db"
+            db.backup_to(backup_path)
+            st.success(f"Backup created at `{backup_path}`")

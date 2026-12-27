@@ -1,17 +1,23 @@
-"""Multi-Model AI Coding & Evaluation Playground - Main Streamlit Entry Point."""
+"""Multi-Model AI Coding & Evaluation Playground - Main 9-Page Streamlit Entry Point."""
 
 from __future__ import annotations
 
 import streamlit as st
 
+from benchmarks.dataset import seed_benchmark_dataset
 from config import APP_NAME, DEFAULT_SYSTEM_PROMPT, TASK_CATEGORIES, load_config
 from database.db import DatabaseManager
 from models.groq_provider import DemoModelProvider, GroqProvider, run_models_concurrently
 from models.model_registry import ModelRegistry, SETTINGS_DEMO_MODE_KEY
 from sample_tasks.tasks import get_all_tasks, get_task_by_id
+from ui.benchmark import render_benchmark_page
+from ui.code_eval import render_code_eval_page
 from ui.comparison import render_comparison_view
 from ui.dashboard import render_dashboard_page
 from ui.history import render_history_page
+from ui.home import render_home_page
+from ui.leaderboard import render_leaderboard_page
+from ui.reports import render_reports_page
 from ui.settings import render_settings_page
 from utils.helpers import validate_prompt
 
@@ -24,10 +30,10 @@ st.set_page_config(
 
 CUSTOM_CSS = """
 <style>
-    .block-container { padding-top: 1.5rem; padding-bottom: 2.5rem; }
+    .block-container { padding-top: 1.4rem; padding-bottom: 2.5rem; }
     .hero-header {
-        background: linear-gradient(135deg, rgba(99,102,241,0.18), rgba(56,189,248,0.10));
-        border: 1px solid rgba(99,102,241,0.32);
+        background: linear-gradient(135deg, rgba(99,102,241,0.20), rgba(56,189,248,0.10));
+        border: 1px solid rgba(99,102,241,0.35);
         border-radius: 14px;
         padding: 1.15rem 1.4rem;
         margin-bottom: 1.2rem;
@@ -73,10 +79,30 @@ CUSTOM_CSS = """
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+PAGES = [
+    "Home",
+    "AI Playground",
+    "Benchmark Center",
+    "Code Evaluation",
+    "Model Leaderboard",
+    "Analytics Dashboard",
+    "Evaluation History",
+    "Reports",
+    "Settings",
+]
+
+
+@st.cache_resource
+def _seed_once(db_path_str: str) -> int:
+    db = DatabaseManager(db_path_str)
+    stats = seed_benchmark_dataset(db)
+    return int(stats["total"])
+
 
 def _init_services():
     config = load_config()
     db = DatabaseManager(config.database_path)
+    _seed_once(str(config.database_path))
     registry = ModelRegistry(db=db)
     groq_provider = GroqProvider(
         api_key=config.groq_api_key,
@@ -102,17 +128,9 @@ def _ensure_model_selection_state(enabled_models):
 
 
 def render_playground_page(config, db, registry, groq_provider, demo_provider, is_demo_mode: bool) -> None:
-    st.markdown(
-        f"""
-        <div class="hero-header">
-            <div class="hero-title">{APP_NAME}</div>
-            <div class="hero-sub">
-                Run the same coding, debugging, SQL, or engineering prompt concurrently across GroqCloud models,
-                compare responses side by side, measure latency &amp; tokens, and evaluate quality.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    st.markdown("## AI Playground")
+    st.caption(
+        "Submit any coding, debugging, SQL, or engineering prompt concurrently across selected GroqCloud models."
     )
 
     if is_demo_mode:
@@ -131,7 +149,6 @@ def render_playground_page(config, db, registry, groq_provider, demo_provider, i
         return
     _ensure_model_selection_state(enabled_models)
 
-    # Sample task loader
     tasks = get_all_tasks()
     task_map = {f"[{t['category']} · {t['difficulty']}] {t['title']}": t["id"] for t in tasks}
 
@@ -195,21 +212,12 @@ def render_playground_page(config, db, registry, groq_provider, demo_provider, i
 
             selected_models = []
             for m in enabled_models:
-                checked = st.checkbox(
-                    f"{m.name}",
-                    key=f"model_chk_{m.key}",
-                    help=f"Model ID: {m.model_id}",
-                )
+                checked = st.checkbox(f"{m.name}", key=f"model_chk_{m.key}", help=f"Model ID: {m.model_id}")
                 if checked:
                     selected_models.append(m)
 
         with st.expander("Advanced: Optional System Instruction", expanded=False):
-            system_prompt = st.text_area(
-                "System Prompt",
-                value=DEFAULT_SYSTEM_PROMPT,
-                height=80,
-                key="system_prompt_input",
-            )
+            system_prompt = st.text_area("System Prompt", value=DEFAULT_SYSTEM_PROMPT, height=80, key="system_prompt_input")
 
         submit_btn = st.button(
             f"Run Prompt on {len(selected_models)} Selected Model(s)",
@@ -235,12 +243,7 @@ def render_playground_page(config, db, registry, groq_provider, demo_provider, i
                     model_configs=selected_models,
                     system_prompt=system_prompt.strip() or DEFAULT_SYSTEM_PROMPT,
                 )
-                # Persist prompt and all model responses in SQLite
-                prompt_id = db.create_prompt(
-                    content=result_or_err,
-                    task_category=task_category,
-                    is_demo=is_demo_mode,
-                )
+                prompt_id = db.create_prompt(content=result_or_err, task_category=task_category, is_demo=is_demo_mode)
                 ok_count = 0
                 for resp in responses:
                     db.save_model_response(
@@ -270,7 +273,6 @@ def render_playground_page(config, db, registry, groq_provider, demo_provider, i
                 label = f"Completed: {ok_count}/{len(responses)} succeeded (Saved as Prompt #{prompt_id})"
                 status_box.update(label=label, state="complete" if ok_count > 0 else "error", expanded=False)
 
-    # Render active comparison (either just submitted or reopened from History)
     active_pid = st.session_state.get("active_prompt_id")
     if active_pid:
         prompt_record = db.get_prompt(int(active_pid))
@@ -291,20 +293,20 @@ def render_playground_page(config, db, registry, groq_provider, demo_provider, i
 def main() -> None:
     config, db, registry, groq_provider, demo_provider = _init_services()
     is_demo_mode = bool(db.get_setting(SETTINGS_DEMO_MODE_KEY, config.demo_mode))
+    active_provider = demo_provider if is_demo_mode else groq_provider
 
-    pages = ["Playground", "Analytics Dashboard", "History", "Settings"]
-    if "nav_page" not in st.session_state:
-        st.session_state["nav_page"] = "Playground"
+    if "nav_page" not in st.session_state or st.session_state["nav_page"] not in PAGES:
+        st.session_state["nav_page"] = "Home"
 
     with st.sidebar:
-        st.markdown("### ⚡ AI Eval Playground")
-        st.caption("Multi-Model GroqCloud Workbench")
+        st.markdown("### ⚡ AI Eval Platform")
+        st.caption("Multi-Model Benchmarking Suite")
         st.markdown("---")
 
         selected_page = st.radio(
             "Navigation",
-            options=pages,
-            index=pages.index(st.session_state["nav_page"]) if st.session_state["nav_page"] in pages else 0,
+            options=PAGES,
+            index=PAGES.index(st.session_state["nav_page"]),
             label_visibility="collapsed",
         )
         st.session_state["nav_page"] = selected_page
@@ -315,23 +317,33 @@ def main() -> None:
 
         counts = db.get_summary_counts(include_demo=True)
         c1, c2 = st.columns(2)
-        c1.metric("Prompts", counts["prompts"])
-        c2.metric("Evals", counts["evaluations"])
+        c1.metric("Benchmark Qs", counts["benchmark_questions"])
+        c2.metric("BM Runs", counts["benchmark_runs"])
         c3, c4 = st.columns(2)
-        c3.metric("Responses", counts["responses"])
-        c4.metric("Checks", counts["test_runs"])
+        c3.metric("Prompts", counts["prompts"])
+        c4.metric("Judge Evals", counts["judge_evals"])
 
         st.markdown("---")
         st.caption("Configured Models:")
         for m in registry.list_models(enabled_only=True):
             st.caption(f"• **{m.name}**\n  `{m.model_id}`")
 
-    if selected_page == "Playground":
+    if selected_page == "Home":
+        render_home_page(db, registry, config, is_demo_mode)
+    elif selected_page == "AI Playground":
         render_playground_page(config, db, registry, groq_provider, demo_provider, is_demo_mode)
+    elif selected_page == "Benchmark Center":
+        render_benchmark_page(db, registry, active_provider, config, is_demo_mode)
+    elif selected_page == "Code Evaluation":
+        render_code_eval_page(db, config)
+    elif selected_page == "Model Leaderboard":
+        render_leaderboard_page(db)
     elif selected_page == "Analytics Dashboard":
         render_dashboard_page(db)
-    elif selected_page == "History":
-        render_history_page(db, registry, config)
+    elif selected_page == "Evaluation History":
+        render_history_page(db, registry, config, provider=active_provider)
+    elif selected_page == "Reports":
+        render_reports_page(db)
     elif selected_page == "Settings":
         render_settings_page(db, registry, groq_provider, config)
 

@@ -1,12 +1,18 @@
-"""Prompt, comparison, and evaluation history page."""
+"""Evaluation History page: prompt history, human ratings, Blind Evaluation, and AI-as-a-Judge."""
 
 from __future__ import annotations
+
+import uuid
 
 import pandas as pd
 import streamlit as st
 
 from config import AppConfig, TASK_CATEGORIES
 from database.db import DatabaseManager
+from evaluation.ai_judge import run_ai_judge
+from evaluation.evaluator import calculate_overall_score
+from evaluation.scoring import assign_blind_labels
+from models.base import BaseModelProvider
 from models.model_registry import ModelRegistry
 from ui.comparison import render_comparison_view
 from utils.helpers import format_cost, format_latency, format_score, format_timestamp, truncate_text
@@ -16,14 +22,22 @@ def render_history_page(
     db: DatabaseManager,
     registry: ModelRegistry,
     config: AppConfig,
+    provider: BaseModelProvider | None = None,
 ) -> None:
-    """Render searchable, filterable history of prompts, responses, and evaluations."""
-    st.markdown("## History")
-    st.caption("Browse, filter, inspect, or reopen previous multi-model comparisons and evaluations.")
+    st.markdown("## Evaluation History")
+    st.caption(
+        "Browse saved comparisons, conduct **blind randomized evaluations** to reduce bias, "
+        "and run optional **AI-as-a-Judge** assessments with strict JSON validation."
+    )
 
-    prompts_tab, evals_tab = st.tabs(["Prompt & Comparison History", "Saved Evaluations"])
+    tab_prompts, tab_evals, tab_blind, tab_judge = st.tabs([
+        "Prompt & Comparison History",
+        "Saved Human Evaluations",
+        "Blind Evaluation (Bias-Reduced)",
+        "AI-as-a-Judge",
+    ])
 
-    with prompts_tab:
+    with tab_prompts:
         all_models = registry.list_models(enabled_only=False)
         model_options = {f"{m.name} ({m.model_id})": m.model_id for m in all_models}
 
@@ -52,60 +66,43 @@ def render_history_page(
             model_ids=[model_options[label] for label in selected_model_labels] if selected_model_labels else None,
             limit=200,
         )
-
         if search_text and search_text.strip():
             q = search_text.strip().lower()
             prompts = [p for p in prompts if q in p["content"].lower() or q in p["task_category"].lower()]
 
         if not prompts:
             st.info("No saved prompt comparisons match your current filters.")
-            return
-
-        st.caption(f"Showing **{len(prompts)}** saved comparison(s).")
-
-        for p in prompts:
-            pid = int(p["id"])
-            mode_tag = "[DEMO]" if p.get("is_demo") else "[LIVE]"
-            title = (
-                f"#{pid} {mode_tag} {p['task_category']} — {truncate_text(p['content'], 78)} "
-                f"({p['success_count']}/{p['response_count']} OK, {p['evaluation_count']} rated) · {format_timestamp(p['created_at'])}"
-            )
-            with st.expander(title, expanded=False):
-                b1, b2, _ = st.columns([1.2, 1.0, 3.0])
-                with b1:
-                    if st.button("Reopen in Playground", key=f"reopen_{pid}", type="primary", use_container_width=True):
+        else:
+            st.caption(f"Showing **{len(prompts)}** saved comparison(s).")
+            for p in prompts:
+                pid = int(p["id"])
+                mode_tag = "[DEMO]" if p.get("is_demo") else "[LIVE]"
+                title = (
+                    f"#{pid} {mode_tag} {p['task_category']} — {truncate_text(p['content'], 78)} "
+                    f"({p['success_count']}/{p['response_count']} OK, {p['evaluation_count']} rated) · {format_timestamp(p['created_at'])}"
+                )
+                with st.expander(title, expanded=False):
+                    b1, b2, _ = st.columns([1.2, 1.0, 3.0])
+                    if b1.button("Reopen in Playground", key=f"reopen_{pid}", type="primary", use_container_width=True):
                         st.session_state["active_prompt_id"] = pid
                         st.session_state["active_test_spec"] = None
-                        st.session_state["nav_page"] = "Playground"
+                        st.session_state["nav_page"] = "AI Playground"
                         st.rerun()
-                with b2:
-                    if st.button("Delete Record", key=f"delete_{pid}", use_container_width=True):
+                    if b2.button("Delete Record", key=f"delete_{pid}", use_container_width=True):
                         db.delete_prompt(pid)
                         if st.session_state.get("active_prompt_id") == pid:
                             st.session_state["active_prompt_id"] = None
-                        st.success(f"Deleted prompt #{pid}.")
                         st.rerun()
+                    responses = db.get_responses_for_prompt(pid)
+                    render_comparison_view(prompt=p, responses=responses, db=db, config=config, test_spec=None, key_prefix=f"hist_{pid}")
 
-                responses = db.get_responses_for_prompt(pid)
-                render_comparison_view(
-                    prompt=p,
-                    responses=responses,
-                    db=db,
-                    config=config,
-                    test_spec=None,
-                    key_prefix=f"hist_{pid}",
-                )
-
-    with evals_tab:
+    with tab_evals:
         include_demo_ev = st.checkbox("Include Demo evaluations", value=True, key="hist_ev_demo")
         evals = db.list_evaluations(include_demo=include_demo_ev, limit=300)
         if not evals:
             st.info("No human evaluations have been saved yet.")
-            return
-
-        rows = []
-        for ev in evals:
-            rows.append(
+        else:
+            rows = [
                 {
                     "Prompt #": ev["prompt_id"],
                     "Category": ev["task_category"],
@@ -118,19 +115,188 @@ def render_history_page(
                     "Usefulness": round(ev["usefulness"], 1),
                     "Latency": format_latency(ev.get("latency_seconds")),
                     "Est. Cost": format_cost(ev.get("estimated_cost")),
-                    "Feedback": truncate_text(ev.get("feedback", ""), 90),
+                    "Feedback": truncate_text(ev.get("feedback", ""), 80),
                     "Updated": format_timestamp(ev.get("updated_at")),
                 }
-            )
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                for ev in evals
+            ]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        avg_by_model = (
-            pd.DataFrame(evals)
-            .groupby("model_name", as_index=False)["overall_score"]
-            .mean()
-            .sort_values("overall_score", ascending=False)
+            avg_df = pd.DataFrame(evals).groupby("model_name", as_index=False)["overall_score"].mean().sort_values("overall_score", ascending=False)
+            avg_df["overall_score"] = avg_df["overall_score"].apply(format_score)
+            avg_df.columns = ["Model", "Average Overall Score"]
+            st.markdown("#### Average Human Scores Summary")
+            st.dataframe(avg_df, use_container_width=True, hide_index=True)
+
+    with tab_blind:
+        st.caption(
+            "Model identities are **hidden** and response order is **randomized** to eliminate brand/position bias. "
+            "Identities are revealed only after you submit ratings."
         )
-        avg_by_model["overall_score"] = avg_by_model["overall_score"].apply(format_score)
-        avg_by_model.columns = ["Model", "Average Overall Score"]
-        st.markdown("#### Average Scores Summary")
-        st.dataframe(avg_by_model, use_container_width=True, hide_index=True)
+        prompts_for_blind = db.list_prompts(include_demo=True, limit=50)
+        eligible = [p for p in prompts_for_blind if p.get("success_count", 0) >= 2]
+        if not eligible:
+            st.info("Submit a prompt to at least 2 models in **AI Playground** to start a blind evaluation session.")
+        else:
+            p_map = {f"#{p['id']} [{p['task_category']}] {truncate_text(p['content'], 65)}": p for p in eligible}
+            chosen_lbl = st.selectbox("Select Comparison to Evaluate Blindly", list(p_map.keys()), key="blind_pick")
+            chosen_p = p_map[chosen_lbl]
+            pid = int(chosen_p["id"])
+
+            if st.button("Start / Reshuffle Blind Session", key="blind_start_btn"):
+                resps = [r for r in db.get_responses_for_prompt(pid) if r["status"] == "success" and r.get("response_content")]
+                shuffled = assign_blind_labels(resps)
+                st.session_state["blind_session"] = {
+                    "session_id": f"blind-{uuid.uuid4().hex[:8]}",
+                    "prompt_id": pid,
+                    "prompt_text": chosen_p["content"],
+                    "items": shuffled,
+                    "revealed": False,
+                }
+
+            session = st.session_state.get("blind_session")
+            if session and session["prompt_id"] == pid:
+                st.markdown("**Task:**")
+                st.info(session["prompt_text"])
+                items = session["items"]
+                cols = st.columns(min(len(items), 3))
+                for idx, item in enumerate(items):
+                    with cols[idx % len(cols)]:
+                        heading = f"**{item['blind_label']}**"
+                        if session.get("revealed"):
+                            heading += f" — Revealed: `{item['model_name']}`"
+                        st.markdown(heading)
+                        with st.container(border=True, height=340):
+                            st.markdown(item["response_content"])
+                        if not session.get("revealed"):
+                            c_v = st.slider("Correctness", 1, 10, 7, key=f"bl_c_{session['session_id']}_{idx}")
+                            q_v = st.slider("Code Quality", 1, 10, 7, key=f"bl_q_{session['session_id']}_{idx}")
+                            cl_v = st.slider("Clarity", 1, 10, 7, key=f"bl_cl_{session['session_id']}_{idx}")
+                            u_v = st.slider("Usefulness", 1, 10, 7, key=f"bl_u_{session['session_id']}_{idx}")
+                            fb = st.text_input("Notes", key=f"bl_fb_{session['session_id']}_{idx}")
+                            if st.button(f"Submit Rating for {item['blind_label']}", key=f"bl_sub_{session['session_id']}_{idx}"):
+                                overall = calculate_overall_score(c_v, q_v, cl_v, u_v)
+                                db.save_blind_evaluation(
+                                    session_id=session["session_id"],
+                                    target_type="response",
+                                    target_id=int(item["id"]),
+                                    blind_label=item["blind_label"],
+                                    display_order=int(item["display_order"]),
+                                    correctness=c_v,
+                                    code_quality=q_v,
+                                    clarity=cl_v,
+                                    usefulness=u_v,
+                                    overall_score=overall,
+                                    feedback=fb,
+                                )
+                                st.success(f"Saved blind rating ({overall:.2f}/10) for {item['blind_label']}.")
+
+                if st.button("Reveal Model Identities", type="primary", key="blind_reveal"):
+                    session["revealed"] = True
+                    st.rerun()
+
+        prev_blind = db.list_blind_evaluations(limit=50)
+        if prev_blind:
+            st.markdown("#### Recent Blind Evaluations")
+            st.dataframe(pd.DataFrame(prev_blind)[["session_id", "blind_label", "display_order", "overall_score", "feedback", "created_at"]], use_container_width=True, hide_index=True)
+
+    with tab_judge:
+        st.caption(
+            "AI-as-a-Judge scores responses blindly using a structured JSON schema validated by Pydantic. "
+            "Judge scores are **kept strictly separate** from human evaluations and measured test metrics."
+        )
+        enabled_models = registry.list_models(enabled_only=True)
+        default_judge_key = db.get_setting("judge_model_key", enabled_models[0].key if enabled_models else "")
+        j_map = {f"{m.name} ({m.model_id})": m for m in enabled_models}
+        j_labels = list(j_map.keys())
+        default_idx = next((i for i, lbl in enumerate(j_labels) if j_map[lbl].key == default_judge_key), 0)
+
+        if provider is None or provider.provider_name == "demo":
+            st.warning("AI-as-a-Judge is disabled in Demo Mode to prevent fabricating judge evaluations.")
+        elif not config.has_groq_api_key:
+            st.error("GROQ_API_KEY is required for AI-as-a-Judge.")
+        elif j_labels:
+            judge_label = st.selectbox("Evaluator (Judge) Model", j_labels, index=default_idx, key="judge_pick_model")
+            judge_model = j_map[judge_label]
+
+            bm_results = [r for r in db.list_benchmark_results(include_demo=False, limit=150) if r["status"] == "success"]
+            if bm_results:
+                r_opts = {f"BM #{r['id']} {r['question_id']} — {r['model_name']}": r for r in bm_results}
+                sel_r_lbl = st.selectbox("Select Benchmark Result to Judge", list(r_opts.keys()), key="judge_pick_res")
+                sel_r = r_opts[sel_r_lbl]
+
+                if st.button("Run Blind AI Judge Evaluation", type="primary", key="judge_run_btn"):
+                    test_summary = None
+                    if sel_r.get("tests_executed"):
+                        test_summary = (
+                            f"Passed: {sel_r.get('passed_count', 0)}, Failed: {sel_r.get('failed_count', 0)} "
+                            f"({sel_r.get('test_pass_rate', 0):.1f}% pass rate)."
+                        )
+                    with st.spinner(f"Judging with {judge_model.name}..."):
+                        try:
+                            validated, meta = run_ai_judge(
+                                provider=provider,
+                                judge_model=judge_model,
+                                question=sel_r.get("question_prompt") or sel_r["question_id"],
+                                response_content=sel_r["response_content"],
+                                expected_behavior=sel_r.get("expected_behavior") or "",
+                                test_summary=test_summary,
+                                blind_label="Response A",
+                            )
+                            db.save_ai_judge_evaluation(
+                                {
+                                    "target_type": "benchmark_result",
+                                    "target_id": sel_r["id"],
+                                    "run_id": sel_r["run_id"],
+                                    "question_id": sel_r["question_id"],
+                                    "evaluated_model_id": sel_r["model_id"],
+                                    "evaluated_model_name": sel_r["model_name"],
+                                    "judge_model_id": meta["judge_model_id"],
+                                    "judge_provider": meta["judge_provider"],
+                                    "blind_label": "Response A",
+                                    "correctness": validated.correctness,
+                                    "completeness": validated.completeness,
+                                    "code_quality": validated.code_quality,
+                                    "logical_consistency": validated.logical_consistency,
+                                    "clarity": validated.clarity,
+                                    "instruction_adherence": validated.instruction_adherence,
+                                    "overall_score": validated.overall_score,
+                                    "reliability_findings": validated.reliability_findings,
+                                    "explanation": validated.explanation,
+                                    "raw_json": meta["raw_json"],
+                                    "test_results_provided": meta["test_results_provided"],
+                                    "is_demo": False,
+                                }
+                            )
+                            st.success(f"Validated AI Judge evaluation saved: **{validated.overall_score:.2f}/10**")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"AI Judge evaluation failed: {exc}")
+            else:
+                st.info("Run a **live** benchmark in **Benchmark Center** to judge saved benchmark responses.")
+
+        saved_judges = db.list_ai_judge_evaluations(include_demo=True, limit=100)
+        if saved_judges:
+            st.markdown("#### Saved AI Judge Evaluations")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Question": j.get("question_id") or f"Prompt #{j.get('prompt_id')}",
+                            "Candidate": j.get("evaluated_model_name"),
+                            "Judge": j.get("judge_model_id"),
+                            "Overall": j.get("overall_score"),
+                            "Correct": j.get("correctness"),
+                            "Complete": j.get("completeness"),
+                            "Quality": j.get("code_quality"),
+                            "Logic": j.get("logical_consistency"),
+                            "Clarity": j.get("clarity"),
+                            "Explanation": truncate_text(j.get("explanation", ""), 90),
+                            "Created": format_timestamp(j.get("created_at")),
+                        }
+                        for j in saved_judges
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )

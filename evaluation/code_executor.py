@@ -1,4 +1,4 @@
-"""Automated Python code syntax validation and Docker-isolated test execution.
+"""Automated Python code extraction, syntax validation, and Docker-isolated test execution.
 
 SECURITY POLICY:
 - AI-generated code is NEVER executed inside the main Streamlit process.
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -21,12 +22,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from utils.helpers import extract_primary_python_code
+from utils.helpers import extract_code_blocks, extract_primary_python_code
 
 _RUNNER_SCRIPT = '''import json
+import math
 import sys
 import time
-import traceback
+
+def values_match(actual, expected, float_tol=1e-6):
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        if math.isnan(expected) and math.isnan(actual):
+            return True
+        return math.isclose(float(actual), float(expected), rel_tol=float_tol, abs_tol=float_tol)
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            values_match(a, e, float_tol) for a, e in zip(actual, expected)
+        )
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return set(actual.keys()) == set(expected.keys()) and all(
+            values_match(actual[k], expected[k], float_tol) for k in expected
+        )
+    return actual == expected
 
 def main():
     spec_path = sys.argv[1]
@@ -37,6 +55,7 @@ def main():
     with open(code_path, "r", encoding="utf-8") as f:
         source = f.read()
 
+    float_tol = float(spec.get("float_tol", 1e-6))
     namespace = {"__name__": "__sandbox__"}
     start = time.perf_counter()
     try:
@@ -72,30 +91,51 @@ def main():
         args = case.get("args", [])
         kwargs = case.get("kwargs", {})
         expected = case.get("expected")
+        expect_exc = case.get("expect_exception")
         desc = case.get("description", f"Test case {idx}")
         try:
             actual = fn(*args, **kwargs)
-            ok = actual == expected
-            if ok:
+            if expect_exc:
+                failed += 1
+                details.append({
+                    "case": desc,
+                    "passed": False,
+                    "expected": f"raises {expect_exc}",
+                    "actual": repr(actual),
+                    "error": f"Expected exception {expect_exc} was not raised.",
+                })
+            else:
+                ok = values_match(actual, expected, float_tol=float_tol)
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1
+                details.append({
+                    "case": desc,
+                    "passed": ok,
+                    "expected": repr(expected),
+                    "actual": repr(actual),
+                    "error": None,
+                })
+        except Exception as exc:
+            if expect_exc and type(exc).__name__ == expect_exc:
                 passed += 1
+                details.append({
+                    "case": desc,
+                    "passed": True,
+                    "expected": f"raises {expect_exc}",
+                    "actual": f"raised {type(exc).__name__}",
+                    "error": None,
+                })
             else:
                 failed += 1
-            details.append({
-                "case": desc,
-                "passed": ok,
-                "expected": repr(expected),
-                "actual": repr(actual),
-                "error": None,
-            })
-        except Exception as exc:
-            failed += 1
-            details.append({
-                "case": desc,
-                "passed": False,
-                "expected": repr(expected),
-                "actual": None,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
+                details.append({
+                    "case": desc,
+                    "passed": False,
+                    "expected": f"raises {expect_exc}" if expect_exc else repr(expected),
+                    "actual": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
 
     elapsed = round(time.perf_counter() - start, 4)
     print(json.dumps({
@@ -126,15 +166,69 @@ class CodeTestResult:
 
     syntax_valid: bool
     executed: bool
-    status: str  # 'passed' | 'failed' | 'syntax_error' | 'no_code' | 'sandbox_unavailable' | 'runtime_error' | 'timeout'
+    status: str
     passed_count: int = 0
     failed_count: int = 0
+    total_tests: int = 0
+    pass_percentage: Optional[float] = None
     execution_time_seconds: Optional[float] = None
     stdout: str = ""
     stderr: str = ""
     error_message: Optional[str] = None
     details: list[dict[str, Any]] = field(default_factory=list)
     extracted_code: Optional[str] = None
+
+
+def compare_outputs(actual: Any, expected: Any, float_tol: float = 1e-6) -> bool:
+    """Compare actual and expected outputs with recursive float tolerance."""
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        if math.isnan(float(expected)) and math.isnan(float(actual)):
+            return True
+        return math.isclose(float(actual), float(expected), rel_tol=float_tol, abs_tol=float_tol)
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(actual) == len(expected) and all(
+            compare_outputs(a, e, float_tol) for a, e in zip(actual, expected)
+        )
+    if isinstance(expected, tuple) and isinstance(actual, tuple):
+        return len(actual) == len(expected) and all(
+            compare_outputs(a, e, float_tol) for a, e in zip(actual, expected)
+        )
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return set(actual.keys()) == set(expected.keys()) and all(
+            compare_outputs(actual[k], expected[k], float_tol) for k in expected
+        )
+    return actual == expected
+
+
+def extract_best_python_code(
+    response_text: Optional[str],
+    expected_function: Optional[str] = None,
+) -> Optional[str]:
+    """Extract the most relevant Python code block from a response with multiple blocks."""
+    if not response_text:
+        return None
+    blocks = extract_code_blocks(response_text)
+    if not blocks:
+        return None
+    py_blocks = [code for lang, code in blocks if lang in ("python", "py", "python3")]
+    candidates = py_blocks or [code for lang, code in blocks if lang == ""]
+    if not candidates:
+        return extract_primary_python_code(response_text)
+
+    if expected_function:
+        matching = [c for c in candidates if f"def {expected_function}" in c or f"class {expected_function}" in c]
+        if matching:
+            # Prefer syntactically valid matching block, then longest
+            valid_matching = [c for c in matching if validate_python_syntax(c)[0]]
+            pool = valid_matching or matching
+            return max(pool, key=len)
+
+    # Prefer syntactically valid longest block
+    valid_blocks = [c for c in candidates if validate_python_syntax(c)[0]]
+    pool = valid_blocks or candidates
+    return max(pool, key=len)
 
 
 def check_docker_availability() -> DockerStatus:
@@ -200,7 +294,8 @@ def evaluate_code_response(
     cpu_limit: str = "0.5",
 ) -> CodeTestResult:
     """Validate Python syntax and optionally run predefined test cases inside Docker."""
-    code = extract_primary_python_code(response_text)
+    expected_fn = test_spec.get("function_name") if test_spec else None
+    code = extract_best_python_code(response_text, expected_function=expected_fn)
     if not code:
         return CodeTestResult(
             syntax_valid=False,
@@ -219,12 +314,15 @@ def evaluate_code_response(
             extracted_code=code,
         )
 
-    if not test_spec or not test_spec.get("test_cases"):
+    cases = test_spec.get("test_cases", []) if test_spec else []
+    total_tests = len(cases)
+    if not cases:
         return CodeTestResult(
             syntax_valid=True,
             executed=False,
             status="syntax_valid_only",
-            error_message="Python syntax is valid. No predefined automated test cases were attached to this prompt.",
+            total_tests=0,
+            error_message="Python syntax is valid. No predefined automated test cases were attached.",
             extracted_code=code,
         )
 
@@ -234,19 +332,16 @@ def evaluate_code_response(
             syntax_valid=True,
             executed=False,
             status="sandbox_unavailable",
+            total_tests=total_tests,
             error_message=f"Syntax check passed, but execution is disabled: {docker_status.reason}",
             extracted_code=code,
         )
 
     with tempfile.TemporaryDirectory(prefix="ai_eval_sandbox_") as tmpdir:
         tmp_path = Path(tmpdir)
-        code_file = tmp_path / "solution.py"
-        spec_file = tmp_path / "spec.json"
-        runner_file = tmp_path / "runner.py"
-
-        code_file.write_text(code, encoding="utf-8")
-        spec_file.write_text(json.dumps(test_spec), encoding="utf-8")
-        runner_file.write_text(_RUNNER_SCRIPT, encoding="utf-8")
+        (tmp_path / "solution.py").write_text(code, encoding="utf-8")
+        (tmp_path / "spec.json").write_text(json.dumps(test_spec), encoding="utf-8")
+        (tmp_path / "runner.py").write_text(_RUNNER_SCRIPT, encoding="utf-8")
 
         cmd = [
             docker_status.cli_path,
@@ -275,7 +370,7 @@ def evaluate_code_response(
                 text=True,
                 timeout=max(1, int(timeout_seconds)) + 5,
                 check=False,
-                env={"PATH": str(Path(docker_status.cli_path).parent)},  # No host secrets/API keys.
+                env={"PATH": str(Path(docker_status.cli_path).parent)},
             )
             elapsed = round(time.perf_counter() - start, 4)
         except subprocess.TimeoutExpired:
@@ -283,7 +378,9 @@ def evaluate_code_response(
                 syntax_valid=True,
                 executed=True,
                 status="timeout",
-                failed_count=len(test_spec.get("test_cases", [])),
+                failed_count=total_tests,
+                total_tests=total_tests,
+                pass_percentage=0.0,
                 execution_time_seconds=float(timeout_seconds),
                 error_message=f"Container execution timed out after {timeout_seconds}s.",
                 extracted_code=code,
@@ -293,6 +390,7 @@ def evaluate_code_response(
                 syntax_valid=True,
                 executed=False,
                 status="runtime_error",
+                total_tests=total_tests,
                 error_message=f"Failed to launch isolated Docker container: {exc}",
                 extracted_code=code,
             )
@@ -304,7 +402,9 @@ def evaluate_code_response(
                 syntax_valid=True,
                 executed=True,
                 status="runtime_error",
-                failed_count=len(test_spec.get("test_cases", [])),
+                failed_count=total_tests,
+                total_tests=total_tests,
+                pass_percentage=0.0,
                 execution_time_seconds=elapsed,
                 stdout=stdout,
                 stderr=stderr,
@@ -319,6 +419,7 @@ def evaluate_code_response(
                 syntax_valid=True,
                 executed=True,
                 status="runtime_error",
+                total_tests=total_tests,
                 execution_time_seconds=elapsed,
                 stdout=stdout,
                 stderr=stderr,
@@ -328,6 +429,8 @@ def evaluate_code_response(
 
         passed = int(payload.get("passed", 0))
         failed = int(payload.get("failed", 0))
+        denom = max(1, passed + failed)
+        pass_pct = round((passed / denom) * 100.0, 1)
         err = payload.get("error")
         status = "passed" if (failed == 0 and not err and passed > 0) else "failed"
         if err and passed == 0:
@@ -339,6 +442,8 @@ def evaluate_code_response(
             status=status,
             passed_count=passed,
             failed_count=failed,
+            total_tests=passed + failed,
+            pass_percentage=pass_pct,
             execution_time_seconds=payload.get("execution_time_seconds", elapsed),
             stdout=stdout,
             stderr=stderr,

@@ -1,0 +1,17 @@
+services:
+  playground:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-eval-playground
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

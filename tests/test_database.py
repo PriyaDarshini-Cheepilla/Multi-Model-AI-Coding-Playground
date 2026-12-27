@@ -163,4 +163,14 @@ def test_empty_analytics_and_validation(temp_db: DatabaseManager):
     with pytest.raises(ValueError):
         temp_db.create_prompt("   ", "Algorithms")
     counts = temp_db.get_summary_counts()
-    assert counts == {"prompts": 0, "responses": 0, "evaluations": 0, "test_runs": 0}
+    assert counts == {
+        "prompts": 0,
+        "responses": 0,
+        "evaluations": 0,
+        "test_runs": 0,
+        "benchmark_questions": 0,
+        "benchmark_runs": 0,
+        "benchmark_results": 0,
+        "judge_evals": 0,
+        "exports": 0,
+    }
