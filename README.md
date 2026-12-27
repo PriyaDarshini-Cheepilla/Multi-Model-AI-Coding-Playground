@@ -210,12 +210,6 @@ pytest -v
 
 ---
 
-## Screenshots
-
-*(Add screenshots of Playground, Side-by-Side Comparison, Analytics Dashboard, History, and Settings pages here after running the application locally.)*
-
----
-
 ## Future Improvements
 
 - Additional providers (OpenAI, Anthropic, Google Gemini, Ollama) via `BaseModelProvider`.
