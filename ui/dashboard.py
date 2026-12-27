@@ -61,9 +61,8 @@ def render_dashboard_page(db: DatabaseManager) -> None:
         with d2:
             date_to = st.date_input("To Date", value=None, key="dash_to")
         with d3:
-            sel_models = st.multiselect("Models (optional filter)", options=[
-                "GPT-OSS 120B", "GPT-OSS 20B", "Qwen 3.8 27B",
-            ], key="dash_models")
+            dynamic_models = db.get_all_model_names(include_demo=include_demo)
+            sel_models = st.multiselect("Models (optional filter)", options=dynamic_models, key="dash_models")
 
     bm_df = db.get_benchmark_results_dataframe(
         include_demo=include_demo,
@@ -73,7 +72,11 @@ def render_dashboard_page(db: DatabaseManager) -> None:
         date_from=date_from.isoformat() if date_from else None,
         date_to=date_to.isoformat() if date_to else None,
     )
-    pg_df = db.get_analytics_dataframe(include_demo=include_demo)
+    pg_df = db.get_analytics_dataframe(
+        include_demo=include_demo,
+        date_from=date_from.isoformat() if date_from else None,
+        date_to=date_to.isoformat() if date_to else None,
+    )
     if sel_models:
         if not bm_df.empty:
             bm_df = bm_df[bm_df["model_name"].isin(sel_models)]
@@ -109,6 +112,11 @@ def render_dashboard_page(db: DatabaseManager) -> None:
     k3.metric("Avg Latency", f"{avg_lat:.2f}s" if avg_lat is not None and pd.notna(avg_lat) else "N/A")
     k4.metric("Measured Tokens", format_tokens(int(total_tokens)) if total_tokens is not None else "N/A")
     k5.metric("Est. Total Cost", format_cost(float(total_cost)) if total_cost is not None else "N/A")
+
+    if not bm_df.empty and "score_weight_coverage" in bm_df.columns:
+        avg_cov = bm_df["score_weight_coverage"].dropna().mean()
+        if pd.notna(avg_cov):
+            st.caption(f"Average Final Score **Weight Coverage**: **{avg_cov:.1f}%** (missing metrics are never treated as 0 or 100).")
 
     # 1 & 2: Overall Model Performance + Test Pass Rate
     c1, c2 = st.columns(2)

@@ -13,6 +13,7 @@ from benchmarks.dataset import (
 from benchmarks.engine import BenchmarkEngine
 from config import AppConfig
 from database.db import DatabaseManager
+from evaluation.ai_judge import run_ai_judge
 from evaluation.code_executor import check_docker_availability
 from models.base import BaseModelProvider
 from models.model_registry import ModelRegistry
@@ -78,13 +79,14 @@ def render_benchmark_page(
             )
             target_questions = [q_options[lbl] for lbl in sel_q_labels] if sel_q_labels else matching_qs
 
-            docker_ok = check_docker_availability().available
+            docker_status = check_docker_availability(docker_image=config.docker_image)
+            docker_ok = docker_status.available and docker_status.image_available is not False
             o1, o2 = st.columns(2)
             with o1:
                 run_static = st.checkbox("Run Static Code Quality Analysis (radon/flake8)", value=True, key="bm_static")
             with o2:
                 run_tests = st.checkbox(
-                    "Run Automated Tests (Docker Sandbox)" if docker_ok else "Validate Syntax (Docker execution disabled)",
+                    f"Run Automated Tests (Docker: {config.docker_image})" if docker_ok else "Validate Syntax (Docker execution disabled)",
                     value=True,
                     key="bm_tests",
                 )
@@ -146,7 +148,7 @@ def render_benchmark_page(
                     f"{format_timestamp(run['created_at'])}"
                 )
                 with st.expander(header, expanded=False):
-                    c1, c2, c3, c4 = st.columns(4)
+                    c1, c2, c3, c4, c5 = st.columns(5)
                     if c1.button("Pause", key=f"bm_pause_{rid}", disabled=run["status"] != "running"):
                         db.update_benchmark_run_status(rid, "paused")
                         st.rerun()
@@ -158,7 +160,12 @@ def render_benchmark_page(
                         models_by_id = {m.model_id: m for m in registry.list_models(enabled_only=False)}
                         run_models = [models_by_id[m["model_id"]] for m in run["selected_models"] if m["model_id"] in models_by_id]
                         if qs and run_models:
-                            engine = BenchmarkEngine(db=db, provider=provider)
+                            engine = BenchmarkEngine(
+                                db=db,
+                                provider=provider,
+                                docker_image=config.docker_image,
+                                code_timeout_seconds=config.code_exec_timeout_seconds,
+                            )
                             with st.spinner(f"Resuming {rid}..."):
                                 engine.run_benchmark(
                                     questions=qs,
@@ -169,13 +176,95 @@ def render_benchmark_page(
                                 )
                             st.success("Resumed run completed.")
                             st.rerun()
-                    if c4.button("Delete Run", key=f"bm_del_{rid}"):
+                    if c4.button("Repeat Run", key=f"bm_repeat_{rid}", disabled=(not is_demo_mode and not config.has_groq_api_key)):
+                        qs = db.list_benchmark_questions(question_ids=run["selected_question_ids"] or None)
+                        models_by_id = {m.model_id: m for m in registry.list_models(enabled_only=False)}
+                        run_models = [models_by_id[m["model_id"]] for m in run["selected_models"] if m["model_id"] in models_by_id]
+                        if qs and run_models:
+                            engine = BenchmarkEngine(
+                                db=db,
+                                provider=provider,
+                                docker_image=config.docker_image,
+                                code_timeout_seconds=config.code_exec_timeout_seconds,
+                            )
+                            with st.spinner(f"Repeating {run['name']}..."):
+                                cloned = engine.run_benchmark(
+                                    questions=qs,
+                                    models=run_models,
+                                    run_name=f"{run['name']} (Repeat)",
+                                    concurrency=run.get("concurrency", 2),
+                                )
+                            st.success(f"Cloned run completed: `{cloned['run_id']}`")
+                            st.rerun()
+                    if c5.button("Delete Run", key=f"bm_del_{rid}"):
                         db.delete_benchmark_run(rid)
                         st.success(f"Deleted run {rid}.")
                         st.rerun()
 
                     results = db.list_benchmark_results(run_id=rid, include_demo=True, limit=500)
                     if results:
+                        # Optional batch AI-as-a-Judge button for live runs
+                        if not run.get("is_demo") and provider.provider_name != "demo" and config.has_groq_api_key:
+                            if st.button("Batch Judge Unjudged Rows & Recompute Scores", key=f"bm_bjudge_{rid}"):
+                                enabled_m = registry.list_models(enabled_only=True)
+                                judge_key = db.get_setting("judge_model_key", enabled_m[0].key if enabled_m else "")
+                                judge_model = next((m for m in enabled_m if m.key == judge_key), enabled_m[0] if enabled_m else None)
+                                existing_targets = {
+                                    int(j["target_id"])
+                                    for j in db.list_ai_judge_evaluations(include_demo=False, target_type="benchmark_result", run_id=rid, limit=1000)
+                                }
+                                to_judge = [r for r in results if r["status"] == "success" and int(r["id"]) not in existing_targets]
+                                if judge_model and to_judge:
+                                    judged_cnt = 0
+                                    with st.spinner(f"Judging {len(to_judge)} row(s) with {judge_model.name}..."):
+                                        for row_r in to_judge:
+                                            t_sum = (
+                                                f"Passed: {row_r.get('passed_count', 0)}, Failed: {row_r.get('failed_count', 0)} ({row_r.get('test_pass_rate', 0):.1f}%)."
+                                                if row_r.get("tests_executed") else None
+                                            )
+                                            try:
+                                                v_out, v_meta = run_ai_judge(
+                                                    provider=provider,
+                                                    judge_model=judge_model,
+                                                    question=row_r.get("question_prompt") or row_r["question_id"],
+                                                    response_content=row_r["response_content"],
+                                                    expected_behavior=row_r.get("expected_behavior") or "",
+                                                    test_summary=t_sum,
+                                                )
+                                                db.save_ai_judge_evaluation(
+                                                    {
+                                                        "target_type": "benchmark_result",
+                                                        "target_id": row_r["id"],
+                                                        "run_id": rid,
+                                                        "question_id": row_r["question_id"],
+                                                        "evaluated_model_id": row_r["model_id"],
+                                                        "evaluated_model_name": row_r["model_name"],
+                                                        "judge_model_id": v_meta["judge_model_id"],
+                                                        "judge_provider": v_meta["judge_provider"],
+                                                        "blind_label": "Response A",
+                                                        "correctness": v_out.correctness,
+                                                        "completeness": v_out.completeness,
+                                                        "code_quality": v_out.code_quality,
+                                                        "logical_consistency": v_out.logical_consistency,
+                                                        "clarity": v_out.clarity,
+                                                        "instruction_adherence": v_out.instruction_adherence,
+                                                        "overall_score": v_out.overall_score,
+                                                        "reliability_findings": v_out.reliability_findings,
+                                                        "explanation": v_out.explanation,
+                                                        "raw_json": v_meta["raw_json"],
+                                                        "test_results_provided": v_meta["test_results_provided"],
+                                                        "is_demo": False,
+                                                    }
+                                                )
+                                                judged_cnt += 1
+                                            except Exception:
+                                                continue
+                                    db.recompute_benchmark_final_scores(run_id=rid)
+                                    st.success(f"Judged {judged_cnt}/{len(to_judge)} rows and recomputed final scores.")
+                                    st.rerun()
+                                else:
+                                    st.info("All successful rows in this run already have AI Judge evaluations.")
+
                         rows = [
                             {
                                 "Question": r["question_id"],
@@ -189,7 +278,11 @@ def render_benchmark_page(
                                 "Syntax OK": "Yes" if r.get("syntax_valid") == 1 else ("No" if r.get("syntax_valid") == 0 else "N/A"),
                                 "Pass %": f"{r['test_pass_rate']:.1f}%" if r.get("test_pass_rate") is not None else "N/A",
                                 "Static Q": f"{r['code_quality_score']:.1f}" if r.get("code_quality_score") is not None else "N/A",
-                                "Final /100": f"{r['final_score']:.1f}" if r.get("final_score") is not None else "N/A",
+                                "Final /100 (Wt Cov)": (
+                                    f"{r['final_score']:.1f} ({r['score_weight_coverage']:.0f}%)"
+                                    if r.get("final_score") is not None and r.get("score_weight_coverage") is not None
+                                    else (f"{r['final_score']:.1f}" if r.get("final_score") is not None else "N/A")
+                                ),
                             }
                             for r in results
                         ]

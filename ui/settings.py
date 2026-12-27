@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -9,7 +10,12 @@ import streamlit as st
 from config import AppConfig
 from database.db import DatabaseManager
 from evaluation.code_executor import check_docker_availability
-from evaluation.scoring import DEFAULT_FINAL_WEIGHTS
+from evaluation.scoring import (
+    DEFAULT_FINAL_WEIGHTS,
+    SETTINGS_FINAL_WEIGHTS_KEY,
+    get_configured_final_weights,
+    normalize_weights,
+)
 from models.groq_provider import GroqProvider
 from models.model_registry import ModelRegistry, SETTINGS_DEMO_MODE_KEY
 from utils.helpers import mask_api_key
@@ -59,9 +65,11 @@ def render_settings_page(
     with s3:
         with st.container(border=True):
             st.markdown("**Docker Code Sandbox**")
-            docker = check_docker_availability()
-            if docker.available:
-                st.success(docker.reason)
+            docker = check_docker_availability(docker_image=config.docker_image)
+            if docker.available and docker.image_available is not False:
+                st.success(f"{docker.reason} Image: `{config.docker_image}`")
+            elif docker.available and docker.image_available is False:
+                st.warning(docker.reason)
             else:
                 st.warning("Disabled (Docker unavailable)")
                 st.caption(docker.reason)
@@ -108,9 +116,42 @@ def render_settings_page(
                 st.success("Default AI Judge model saved.")
     with w_col:
         with st.container(border=True):
-            st.markdown("**Final Benchmark Score Weights (/100)**")
-            for k, v in DEFAULT_FINAL_WEIGHTS.items():
-                st.write(f"- `{k}`: **{int(v * 100)}%**")
+            st.markdown("**Final Benchmark Score Weights (Editable, Normalized to 100%)**")
+            current_w = get_configured_final_weights(db)
+            w_inputs: dict[str, float] = {}
+            wc1, wc2 = st.columns(2)
+            labels = [
+                ("test_pass_rate", "Test Pass Rate"),
+                ("code_quality", "Static Code Quality"),
+                ("correctness", "Correctness (Judge)"),
+                ("clarity", "Clarity (Judge)"),
+                ("efficiency", "Efficiency (Latency)"),
+            ]
+            for idx, (wk, wlabel) in enumerate(labels):
+                target_col = wc1 if idx % 2 == 0 else wc2
+                w_inputs[wk] = target_col.number_input(
+                    wlabel,
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=round(current_w.get(wk, DEFAULT_FINAL_WEIGHTS[wk]) * 100.0, 1),
+                    step=5.0,
+                    key=f"wt_{wk}",
+                )
+            wb1, wb2 = st.columns(2)
+            if wb1.button("Save Weights & Recompute", key="save_weights_btn", type="primary"):
+                try:
+                    norm = normalize_weights(w_inputs)
+                    db.set_setting(SETTINGS_FINAL_WEIGHTS_KEY, norm)
+                    updated_n = db.recompute_benchmark_final_scores(weights=norm)
+                    st.success(f"Saved normalized weights and recomputed {updated_n} benchmark result(s).")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+            if wb2.button("Reset Weights", key="reset_weights_btn"):
+                db.set_setting(SETTINGS_FINAL_WEIGHTS_KEY, DEFAULT_FINAL_WEIGHTS)
+                db.recompute_benchmark_final_scores(weights=DEFAULT_FINAL_WEIGHTS)
+                st.success("Reset weights to defaults (40/20/20/10/10).")
+                st.rerun()
             st.caption("Missing metrics are kept separate and never treated as 0 or 100.")
 
     # Section 3: Model & Pricing Configuration
@@ -168,7 +209,18 @@ def render_settings_page(
         else:
             st.error(f"Integrity Check Failed: `{msg}`")
     with d2:
-        if st.button("Create Backup Snapshot", key="db_backup_btn"):
-            backup_path = Path(config.database_path).parent / "backups" / "playground_backup.db"
+        if st.button("Create Timestamped Backup", key="db_backup_btn"):
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            backup_path = Path(config.database_path).parent / "backups" / f"playground_backup_{stamp}.db"
             db.backup_to(backup_path)
+            st.session_state["latest_backup_path"] = str(backup_path)
             st.success(f"Backup created at `{backup_path}`")
+        latest_bp = st.session_state.get("latest_backup_path")
+        if latest_bp and Path(latest_bp).is_file():
+            st.download_button(
+                "Download Latest Backup (.db)",
+                data=Path(latest_bp).read_bytes(),
+                file_name=Path(latest_bp).name,
+                mime="application/octet-stream",
+                key="db_backup_dl",
+            )

@@ -21,6 +21,31 @@ from utils.exporter import (
 from utils.helpers import format_timestamp
 
 
+@st.cache_data(show_spinner=False)
+def _cached_pdf_bytes(
+    title: str,
+    summary_items: tuple[tuple[str, str], ...],
+    lb_json: str,
+    cat_json: str,
+    insights_json: str,
+    notes: str,
+) -> bytes:
+    import io as _io
+    import json as _json
+
+    lb = pd.read_json(_io.StringIO(lb_json)) if lb_json else pd.DataFrame()
+    cat = pd.read_json(_io.StringIO(cat_json)) if cat_json else pd.DataFrame()
+    ins = _json.loads(insights_json) if insights_json else []
+    return generate_pdf_report(
+        title=title,
+        summary_stats=dict(summary_items),
+        leaderboard_df=lb,
+        category_df=cat,
+        insights=ins,
+        notes=notes,
+    )
+
+
 def render_reports_page(db: DatabaseManager) -> None:
     st.markdown("## Reports & Exports")
     st.caption(
@@ -135,12 +160,14 @@ def render_reports_page(db: DatabaseManager) -> None:
             if not bm_df.empty and "final_score" in bm_df.columns
             else pd.DataFrame()
         )
-        pdf_bytes = generate_pdf_report(
+        import json as _json
+
+        pdf_bytes = _cached_pdf_bytes(
             title="Multi-Model AI Coding & Evaluation Report",
-            summary_stats=summary_stats,
-            leaderboard_df=leaderboard_df,
-            category_df=cat_df,
-            insights=insights,
+            summary_items=tuple((k, str(v)) for k, v in summary_stats.items()),
+            lb_json=leaderboard_df.to_json() if not leaderboard_df.empty else "",
+            cat_json=cat_df.to_json() if not cat_df.empty else "",
+            insights_json=_json.dumps(insights, default=str),
             notes="Actual stored SQLite records. Measured metrics and subjective ratings are strictly separated.",
         )
         if st.download_button(

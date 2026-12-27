@@ -178,6 +178,7 @@ def compute_benchmark_leaderboard(
                 "Confidence": confidence_label(completed_n),
                 "Success Rate (%)": round(completed_n / total * 100.0, 1) if total else 0.0,
                 "Final Score (/100)": _mean("final_score", 2),
+                "Weight Coverage (%)": _mean("score_weight_coverage", 1),
                 "Test Pass Rate (%)": _mean("test_pass_rate", 1),
                 "Static Quality (/100)": _mean("code_quality_score", 1),
                 "AI Judge (/10)": _mean("judge_overall_score", 2),

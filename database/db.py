@@ -756,9 +756,10 @@ class DatabaseManager:
                     estimated_cost, status, error_message, syntax_valid,
                     tests_executed, passed_count, failed_count, test_pass_rate,
                     test_details_json, code_quality_score, code_quality_json,
-                    reliability_json, final_score, is_demo, created_at
+                    reliability_json, final_score, score_weight_coverage,
+                    score_components_json, is_demo, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, question_id, model_id) DO UPDATE SET
                     response_content = excluded.response_content,
                     extracted_code = excluded.extracted_code,
@@ -779,6 +780,8 @@ class DatabaseManager:
                     code_quality_json = excluded.code_quality_json,
                     reliability_json = excluded.reliability_json,
                     final_score = excluded.final_score,
+                    score_weight_coverage = excluded.score_weight_coverage,
+                    score_components_json = excluded.score_components_json,
                     created_at = excluded.created_at
                 """,
                 (
@@ -808,6 +811,8 @@ class DatabaseManager:
                     json.dumps(payload.get("code_quality") or {}),
                     json.dumps(payload.get("reliability_findings") or []),
                     payload.get("final_score"),
+                    payload.get("score_weight_coverage"),
+                    json.dumps(payload.get("score_components") or {}),
                     int(payload.get("is_demo", False)),
                     now,
                 ),
@@ -1061,6 +1066,133 @@ class DatabaseManager:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def recompute_benchmark_final_scores(
+        self,
+        run_id: Optional[str] = None,
+        weights: Optional[dict[str, float]] = None,
+    ) -> int:
+        """Recompute final_score & score_weight_coverage merging objective metrics with latest AI Judge scores."""
+        from evaluation.scoring import (
+            compute_final_benchmark_score,
+            get_configured_final_weights,
+            normalize_latency_efficiency,
+        )
+
+        active_weights = weights or get_configured_final_weights(self)
+        clause = "WHERE br.run_id = ?" if run_id else ""
+        params = (run_id,) if run_id else ()
+        updated = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    br.id, br.status, br.test_pass_rate, br.code_quality_score, br.latency_seconds,
+                    je.correctness AS judge_correctness, je.clarity AS judge_clarity
+                FROM benchmark_results br
+                LEFT JOIN (
+                    SELECT a.*
+                    FROM ai_judge_evaluations a
+                    INNER JOIN (
+                        SELECT target_id, MAX(id) AS max_id
+                        FROM ai_judge_evaluations
+                        WHERE target_type = 'benchmark_result'
+                        GROUP BY target_id
+                    ) latest ON a.id = latest.max_id
+                ) je ON je.target_id = br.id
+                {clause}
+                """,
+                params,
+            ).fetchall()
+            for r in rows:
+                if r["status"] != "success":
+                    continue
+                eff = normalize_latency_efficiency(r["latency_seconds"])
+                bd = compute_final_benchmark_score(
+                    test_pass_rate_pct=r["test_pass_rate"],
+                    code_quality_100=r["code_quality_score"],
+                    correctness_10=r["judge_correctness"],
+                    clarity_10=r["judge_clarity"],
+                    efficiency_100=eff,
+                    weights=active_weights,
+                )
+                conn.execute(
+                    """
+                    UPDATE benchmark_results
+                    SET final_score = ?, score_weight_coverage = ?, score_components_json = ?
+                    WHERE id = ?
+                    """,
+                    (bd.score_100, bd.weight_coverage_pct, json.dumps(bd.components), int(r["id"])),
+                )
+                updated += 1
+        return updated
+
+    def save_pairwise_vote(
+        self,
+        session_id: str,
+        prompt_id: int,
+        left_response_id: int,
+        right_response_id: int,
+        winner_response_id: Optional[int],
+        is_tie: bool = False,
+        notes: str = "",
+    ) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO pairwise_votes (
+                    session_id, prompt_id, left_response_id, right_response_id,
+                    winner_response_id, is_tie, notes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    int(prompt_id),
+                    int(left_response_id),
+                    int(right_response_id),
+                    int(winner_response_id) if winner_response_id is not None else None,
+                    int(is_tie),
+                    notes.strip(),
+                    now,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def list_pairwise_votes(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    pv.*,
+                    mr_l.model_name AS left_model_name,
+                    mr_r.model_name AS right_model_name,
+                    mr_w.model_name AS winner_model_name
+                FROM pairwise_votes pv
+                LEFT JOIN model_responses mr_l ON mr_l.id = pv.left_response_id
+                LEFT JOIN model_responses mr_r ON mr_r.id = pv.right_response_id
+                LEFT JOIN model_responses mr_w ON mr_w.id = pv.winner_response_id
+                ORDER BY pv.created_at DESC, pv.id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_all_model_names(self, include_demo: bool = True) -> list[str]:
+        """Return distinct model names recorded across benchmark_results and model_responses."""
+        clause = "" if include_demo else "WHERE is_demo = 0"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT model_name FROM benchmark_results {clause}
+                UNION
+                SELECT DISTINCT model_name FROM model_responses {clause}
+                ORDER BY model_name ASC
+                """
+            ).fetchall()
+            return [str(r[0]) for r in rows if r[0]]
+
     # ------------------------------------------------------------------
     # v2 Export History CRUD
     # ------------------------------------------------------------------
@@ -1093,9 +1225,24 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Analytics Data Extraction (v1 preserved + extended)
     # ------------------------------------------------------------------
-    def get_analytics_dataframe(self, include_demo: bool = True) -> pd.DataFrame:
+    def get_analytics_dataframe(
+        self,
+        include_demo: bool = True,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> pd.DataFrame:
         """Return a joined DataFrame of playground responses, prompts, and evaluations."""
-        demo_clause = "" if include_demo else "WHERE p.is_demo = 0"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_demo:
+            clauses.append("p.is_demo = 0")
+        if date_from:
+            clauses.append("substr(mr.created_at, 1, 10) >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("substr(mr.created_at, 1, 10) <= ?")
+            params.append(date_to)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT
                 mr.id AS response_id,
@@ -1134,11 +1281,11 @@ class DatabaseManager:
                     GROUP BY target_id
                 ) latest ON a.id = latest.max_id
             ) je ON je.target_id = mr.id
-            {demo_clause}
+            {where_sql}
             ORDER BY mr.created_at ASC, mr.id ASC
         """
         with self._connect() as conn:
-            rows = conn.execute(sql).fetchall()
+            rows = conn.execute(sql, params).fetchall()
             if not rows:
                 return pd.DataFrame()
             df = pd.DataFrame([dict(r) for r in rows])

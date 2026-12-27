@@ -33,7 +33,7 @@ def test_non_destructive_migration_preserves_v1_rows(tmp_path: Path):
 
     # Open with v2 DatabaseManager — should migrate cleanly without deleting legacy row
     db = DatabaseManager(db_file)
-    assert db.get_schema_versions() == [1, 2]
+    assert db.get_schema_versions() == [1, 2, 3]
     assert len(db.list_prompts()) == 1
     assert db.list_prompts()[0]["content"] == "Legacy user prompt"
     ok, msg = db.check_integrity()

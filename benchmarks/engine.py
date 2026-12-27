@@ -14,7 +14,11 @@ from database.db import DatabaseManager
 from evaluation.code_executor import evaluate_code_response, extract_best_python_code
 from evaluation.code_quality import analyze_python_quality
 from evaluation.reliability import run_reliability_checks
-from evaluation.scoring import compute_final_benchmark_score, normalize_latency_efficiency
+from evaluation.scoring import (
+    compute_final_benchmark_score,
+    get_configured_final_weights,
+    normalize_latency_efficiency,
+)
 from models.base import BaseModelProvider, ModelConfig
 
 
@@ -31,7 +35,7 @@ class BenchmarkEngine:
         self,
         db: DatabaseManager,
         provider: BaseModelProvider,
-        docker_image: str = "python:3.11-slim",
+        docker_image: str = "playground-python-sandbox:latest",
         code_timeout_seconds: int = 5,
     ) -> None:
         self.db = db
@@ -62,6 +66,8 @@ class BenchmarkEngine:
         code_quality_dict: dict[str, Any] = {}
         reliability_findings: list[dict[str, str]] = []
         final_score = None
+        score_weight_coverage = None
+        score_components: dict[str, Any] = {}
 
         if resp.is_success and resp.content:
             extracted_code = extract_best_python_code(resp.content, expected_function=expected_fn)
@@ -100,14 +106,18 @@ class BenchmarkEngine:
             )
 
             eff = normalize_latency_efficiency(resp.latency_seconds)
+            weights = get_configured_final_weights(self.db)
             score_bd = compute_final_benchmark_score(
                 test_pass_rate_pct=test_pass_rate,
                 code_quality_100=code_quality_score,
                 correctness_10=None,  # Kept separate until human or AI judge rates it
                 clarity_10=None,
                 efficiency_100=eff,
+                weights=weights,
             )
             final_score = score_bd.score_100
+            score_weight_coverage = score_bd.weight_coverage_pct
+            score_components = score_bd.components
 
         payload = {
             "run_id": run_id,
@@ -136,6 +146,8 @@ class BenchmarkEngine:
             "code_quality": code_quality_dict,
             "reliability_findings": reliability_findings,
             "final_score": final_score,
+            "score_weight_coverage": score_weight_coverage,
+            "score_components": score_components,
             "is_demo": resp.is_demo,
         }
         self.db.save_benchmark_result(payload)

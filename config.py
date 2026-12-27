@@ -113,7 +113,7 @@ class AppConfig:
     app_env: str = "development"
     request_timeout_seconds: int = 60
     max_retries: int = 2
-    docker_image: str = "python:3.11-slim"
+    docker_image: str = "playground-python-sandbox:latest"
     code_exec_timeout_seconds: int = 5
     code_exec_memory_limit: str = "128m"
     code_exec_cpu_limit: str = "0.5"
@@ -138,6 +138,6 @@ def load_config() -> AppConfig:
         app_env=os.getenv("APP_ENV", "development").strip(),
         request_timeout_seconds=_parse_int(os.getenv("REQUEST_TIMEOUT_SECONDS"), 60, 5, 300),
         max_retries=_parse_int(os.getenv("MAX_RETRIES"), 2, 0, 5),
-        docker_image=os.getenv("DOCKER_PYTHON_IMAGE", "python:3.11-slim").strip(),
+        docker_image=os.getenv("DOCKER_PYTHON_IMAGE", "playground-python-sandbox:latest").strip(),
         code_exec_timeout_seconds=_parse_int(os.getenv("CODE_EXEC_TIMEOUT_SECONDS"), 5, 1, 30),
     )

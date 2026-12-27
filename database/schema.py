@@ -160,6 +160,8 @@ CREATE TABLE IF NOT EXISTS benchmark_results (
     code_quality_json TEXT DEFAULT '{}',
     reliability_json TEXT DEFAULT '[]',
     final_score REAL,
+    score_weight_coverage REAL,
+    score_components_json TEXT DEFAULT '{}',
     is_demo INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     UNIQUE(run_id, question_id, model_id),

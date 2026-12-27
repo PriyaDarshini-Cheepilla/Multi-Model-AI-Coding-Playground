@@ -191,6 +191,21 @@ def render_history_page(
                                 )
                                 st.success(f"Saved blind rating ({overall:.2f}/10) for {item['blind_label']}.")
 
+                if len(items) >= 2 and not session.get("revealed"):
+                    st.markdown("#### Pairwise A vs B Winner Vote")
+                    left_item, right_item = items[0], items[1]
+                    pw_notes = st.text_input("Optional pairwise rationale", key=f"pw_notes_{session['session_id']}")
+                    pw1, pw2, pw3 = st.columns(3)
+                    if pw1.button(f"{left_item['blind_label']} Wins", key=f"pw_l_{session['session_id']}", use_container_width=True):
+                        db.save_pairwise_vote(session["session_id"], pid, int(left_item["id"]), int(right_item["id"]), int(left_item["id"]), False, pw_notes)
+                        st.success(f"Recorded pairwise vote: {left_item['blind_label']} won.")
+                    if pw2.button("Tie", key=f"pw_t_{session['session_id']}", use_container_width=True):
+                        db.save_pairwise_vote(session["session_id"], pid, int(left_item["id"]), int(right_item["id"]), None, True, pw_notes)
+                        st.success("Recorded pairwise vote: Tie.")
+                    if pw3.button(f"{right_item['blind_label']} Wins", key=f"pw_r_{session['session_id']}", use_container_width=True):
+                        db.save_pairwise_vote(session["session_id"], pid, int(left_item["id"]), int(right_item["id"]), int(right_item["id"]), False, pw_notes)
+                        st.success(f"Recorded pairwise vote: {right_item['blind_label']} won.")
+
                 if st.button("Reveal Model Identities", type="primary", key="blind_reveal"):
                     session["revealed"] = True
                     st.rerun()
@@ -199,6 +214,10 @@ def render_history_page(
         if prev_blind:
             st.markdown("#### Recent Blind Evaluations")
             st.dataframe(pd.DataFrame(prev_blind)[["session_id", "blind_label", "display_order", "overall_score", "feedback", "created_at"]], use_container_width=True, hide_index=True)
+        prev_pw = db.list_pairwise_votes(limit=50)
+        if prev_pw:
+            st.markdown("#### Recent Pairwise Votes")
+            st.dataframe(pd.DataFrame(prev_pw)[["session_id", "prompt_id", "left_model_name", "right_model_name", "winner_model_name", "is_tie", "notes", "created_at"]], use_container_width=True, hide_index=True)
 
     with tab_judge:
         st.caption(
@@ -219,61 +238,120 @@ def render_history_page(
             judge_label = st.selectbox("Evaluator (Judge) Model", j_labels, index=default_idx, key="judge_pick_model")
             judge_model = j_map[judge_label]
 
-            bm_results = [r for r in db.list_benchmark_results(include_demo=False, limit=150) if r["status"] == "success"]
-            if bm_results:
-                r_opts = {f"BM #{r['id']} {r['question_id']} — {r['model_name']}": r for r in bm_results}
-                sel_r_lbl = st.selectbox("Select Benchmark Result to Judge", list(r_opts.keys()), key="judge_pick_res")
-                sel_r = r_opts[sel_r_lbl]
+            target_source = st.radio(
+                "Response Source",
+                options=["Benchmark Result", "Playground Response"],
+                horizontal=True,
+                key="judge_target_src",
+            )
+            if target_source == "Benchmark Result":
+                bm_results = [r for r in db.list_benchmark_results(include_demo=False, limit=150) if r["status"] == "success"]
+                if bm_results:
+                    r_opts = {f"BM #{r['id']} {r['question_id']} — {r['model_name']}": r for r in bm_results}
+                    sel_r_lbl = st.selectbox("Select Benchmark Result to Judge", list(r_opts.keys()), key="judge_pick_res")
+                    sel_r = r_opts[sel_r_lbl]
 
-                if st.button("Run Blind AI Judge Evaluation", type="primary", key="judge_run_btn"):
-                    test_summary = None
-                    if sel_r.get("tests_executed"):
-                        test_summary = (
-                            f"Passed: {sel_r.get('passed_count', 0)}, Failed: {sel_r.get('failed_count', 0)} "
-                            f"({sel_r.get('test_pass_rate', 0):.1f}% pass rate)."
-                        )
-                    with st.spinner(f"Judging with {judge_model.name}..."):
-                        try:
-                            validated, meta = run_ai_judge(
-                                provider=provider,
-                                judge_model=judge_model,
-                                question=sel_r.get("question_prompt") or sel_r["question_id"],
-                                response_content=sel_r["response_content"],
-                                expected_behavior=sel_r.get("expected_behavior") or "",
-                                test_summary=test_summary,
-                                blind_label="Response A",
+                    if st.button("Run Blind AI Judge Evaluation", type="primary", key="judge_run_btn"):
+                        test_summary = None
+                        if sel_r.get("tests_executed"):
+                            test_summary = (
+                                f"Passed: {sel_r.get('passed_count', 0)}, Failed: {sel_r.get('failed_count', 0)} "
+                                f"({sel_r.get('test_pass_rate', 0):.1f}% pass rate)."
                             )
-                            db.save_ai_judge_evaluation(
-                                {
-                                    "target_type": "benchmark_result",
-                                    "target_id": sel_r["id"],
-                                    "run_id": sel_r["run_id"],
-                                    "question_id": sel_r["question_id"],
-                                    "evaluated_model_id": sel_r["model_id"],
-                                    "evaluated_model_name": sel_r["model_name"],
-                                    "judge_model_id": meta["judge_model_id"],
-                                    "judge_provider": meta["judge_provider"],
-                                    "blind_label": "Response A",
-                                    "correctness": validated.correctness,
-                                    "completeness": validated.completeness,
-                                    "code_quality": validated.code_quality,
-                                    "logical_consistency": validated.logical_consistency,
-                                    "clarity": validated.clarity,
-                                    "instruction_adherence": validated.instruction_adherence,
-                                    "overall_score": validated.overall_score,
-                                    "reliability_findings": validated.reliability_findings,
-                                    "explanation": validated.explanation,
-                                    "raw_json": meta["raw_json"],
-                                    "test_results_provided": meta["test_results_provided"],
-                                    "is_demo": False,
-                                }
-                            )
-                            st.success(f"Validated AI Judge evaluation saved: **{validated.overall_score:.2f}/10**")
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(f"AI Judge evaluation failed: {exc}")
+                        with st.spinner(f"Judging with {judge_model.name}..."):
+                            try:
+                                validated, meta = run_ai_judge(
+                                    provider=provider,
+                                    judge_model=judge_model,
+                                    question=sel_r.get("question_prompt") or sel_r["question_id"],
+                                    response_content=sel_r["response_content"],
+                                    expected_behavior=sel_r.get("expected_behavior") or "",
+                                    test_summary=test_summary,
+                                    blind_label="Response A",
+                                )
+                                db.save_ai_judge_evaluation(
+                                    {
+                                        "target_type": "benchmark_result",
+                                        "target_id": sel_r["id"],
+                                        "run_id": sel_r["run_id"],
+                                        "question_id": sel_r["question_id"],
+                                        "evaluated_model_id": sel_r["model_id"],
+                                        "evaluated_model_name": sel_r["model_name"],
+                                        "judge_model_id": meta["judge_model_id"],
+                                        "judge_provider": meta["judge_provider"],
+                                        "blind_label": "Response A",
+                                        "correctness": validated.correctness,
+                                        "completeness": validated.completeness,
+                                        "code_quality": validated.code_quality,
+                                        "logical_consistency": validated.logical_consistency,
+                                        "clarity": validated.clarity,
+                                        "instruction_adherence": validated.instruction_adherence,
+                                        "overall_score": validated.overall_score,
+                                        "reliability_findings": validated.reliability_findings,
+                                        "explanation": validated.explanation,
+                                        "raw_json": meta["raw_json"],
+                                        "test_results_provided": meta["test_results_provided"],
+                                        "is_demo": False,
+                                    }
+                                )
+                                db.recompute_benchmark_final_scores(run_id=sel_r["run_id"])
+                                st.success(f"Validated AI Judge evaluation saved (**{validated.overall_score:.2f}/10**) and final score recomputed.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"AI Judge evaluation failed: {exc}")
+                else:
+                    st.info("Run a **live** benchmark in **Benchmark Center** to judge saved benchmark responses.")
             else:
-                st.info("Run a **live** benchmark in **Benchmark Center** to judge saved benchmark responses.")
+                pg_prompts = db.list_prompts(include_demo=False, limit=50)
+                pg_items = []
+                for p in pg_prompts:
+                    for r in db.get_responses_for_prompt(int(p["id"])):
+                        if r["status"] == "success" and r.get("response_content"):
+                            pg_items.append((p, r))
+                if pg_items:
+                    p_opts = {f"Prompt #{p['id']} ({p['task_category']}) — {r['model_name']} [Resp #{r['id']}]": (p, r) for p, r in pg_items}
+                    sel_p_lbl = st.selectbox("Select Playground Response to Judge", list(p_opts.keys()), key="judge_pick_pg")
+                    sel_p, sel_resp = p_opts[sel_p_lbl]
+                    if st.button("Judge Playground Response", type="primary", key="judge_pg_btn"):
+                        with st.spinner(f"Judging with {judge_model.name}..."):
+                            try:
+                                validated, meta = run_ai_judge(
+                                    provider=provider,
+                                    judge_model=judge_model,
+                                    question=sel_p["content"],
+                                    response_content=sel_resp["response_content"],
+                                    blind_label="Response A",
+                                )
+                                db.save_ai_judge_evaluation(
+                                    {
+                                        "target_type": "response",
+                                        "target_id": sel_resp["id"],
+                                        "prompt_id": sel_p["id"],
+                                        "evaluated_model_id": sel_resp["model_id"],
+                                        "evaluated_model_name": sel_resp["model_name"],
+                                        "judge_model_id": meta["judge_model_id"],
+                                        "judge_provider": meta["judge_provider"],
+                                        "blind_label": "Response A",
+                                        "correctness": validated.correctness,
+                                        "completeness": validated.completeness,
+                                        "code_quality": validated.code_quality,
+                                        "logical_consistency": validated.logical_consistency,
+                                        "clarity": validated.clarity,
+                                        "instruction_adherence": validated.instruction_adherence,
+                                        "overall_score": validated.overall_score,
+                                        "reliability_findings": validated.reliability_findings,
+                                        "explanation": validated.explanation,
+                                        "raw_json": meta["raw_json"],
+                                        "test_results_provided": False,
+                                        "is_demo": False,
+                                    }
+                                )
+                                st.success(f"Validated Playground AI Judge evaluation saved: **{validated.overall_score:.2f}/10**")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"AI Judge evaluation failed: {exc}")
+                else:
+                    st.info("Submit a live prompt in **AI Playground** first.")
 
         saved_judges = db.list_ai_judge_evaluations(include_demo=True, limit=100)
         if saved_judges:
@@ -291,6 +369,7 @@ def render_history_page(
                             "Quality": j.get("code_quality"),
                             "Logic": j.get("logical_consistency"),
                             "Clarity": j.get("clarity"),
+                            "Reliability Findings": "; ".join(j.get("reliability_findings") or []) or "None",
                             "Explanation": truncate_text(j.get("explanation", ""), 90),
                             "Created": format_timestamp(j.get("created_at")),
                         }

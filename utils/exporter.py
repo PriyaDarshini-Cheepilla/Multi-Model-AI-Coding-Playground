@@ -106,7 +106,7 @@ def generate_pdf_report(
         keep_cols = [
             c for c in [
                 "Rank", "Model", "Samples (OK/Total)", "Confidence",
-                "Final Score (/100)", "Test Pass Rate (%)",
+                "Final Score (/100)", "Weight Coverage (%)", "Test Pass Rate (%)",
                 "Static Quality (/100)", "Avg Latency (s)", "Total Est. Cost ($)",
             ]
             if c in leaderboard_df.columns
